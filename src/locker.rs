@@ -36,7 +36,7 @@ use wayland_client::Proxy;
 use wayland_client::protocol::wl_output::WlOutput;
 
 use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
-use crate::fl;
+use crate::{fl, phone_unlock};
 
 /// Minimum time duration of a PAM attempt.
 ///
@@ -280,7 +280,11 @@ pub enum Message {
     DropdownToggle(Dropdown),
     KeyboardLayout(usize),
     Inhibit(Arc<OwnedFd>),
+    PasswordInput(String, bool, String),
     Submit(String),
+    StartPhoneUnlock,
+    CancelPhoneUnlock,
+    PhoneUnlockFinished(u64, phone_unlock::Result),
     Surface(surface::Action<Message>),
     Suspend,
     TimeAppletConfig(TimeAppletConfig),
@@ -324,6 +328,9 @@ pub struct App {
     inhibit_opt: Option<Arc<OwnedFd>>,
     value_tx_opt: Option<mpsc::Sender<String>>,
     authenticating: bool,
+    phone_unlock_configured: bool,
+    phone_unlock_attempt: Option<(u64, cosmic::iced::task::Handle)>,
+    phone_unlock_sequence: u64,
 }
 
 impl App {
@@ -574,8 +581,7 @@ impl App {
                         if !self.authenticating {
                             text_input = text_input
                                 .on_input(|input| {
-                                    common::Message::Prompt(prompt.clone(), *secret, Some(input))
-                                        .into()
+                                    Message::PasswordInput(prompt.clone(), *secret, input)
                                 })
                                 .on_submit(Message::Submit);
                         }
@@ -621,6 +627,21 @@ impl App {
                 }
             } else {
                 column = column.push(widget::text(""));
+            }
+
+            if self.phone_unlock_configured && matches!(self.state, State::Locked { .. }) {
+                if self.phone_unlock_attempt.is_some() {
+                    column = column.push(widget::text(fl!("phone-unlock-waiting"))).push(
+                        widget::button::standard(fl!("cancel"))
+                            .on_press(Message::CancelPhoneUnlock),
+                    );
+                } else {
+                    column = column.push(
+                        widget::button::standard(fl!("phone-unlock")).on_press_maybe(
+                            (!self.authenticating).then_some(Message::StartPhoneUnlock),
+                        ),
+                    );
+                }
             }
 
             widget::container(column)
@@ -713,6 +734,9 @@ impl cosmic::Application for App {
             inhibit_opt: None,
             value_tx_opt: None,
             authenticating: false,
+            phone_unlock_configured: false,
+            phone_unlock_attempt: None,
+            phone_unlock_sequence: 0,
         };
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {
@@ -917,6 +941,8 @@ impl cosmic::Application for App {
                     }
 
                     let username = self.flags.user_data.name.clone();
+                    self.phone_unlock_configured =
+                        phone_unlock::configured(self.flags.user_data.uid);
                     let (locked_task, locked_handle) =
                         cosmic::task::stream(cosmic::iced::stream::channel(
                             16,
@@ -1061,6 +1087,7 @@ impl cosmic::Application for App {
                 SessionLockEvent::Unlocked => {
                     tracing::info!("session unlocked");
                     self.state = State::Unlocked;
+                    self.phone_unlock_attempt = None;
 
                     let mut commands = Vec::new();
                     for surface_id in self.common.surface_ids.values() {
@@ -1100,6 +1127,7 @@ impl cosmic::Application for App {
             }
             Message::Inhibit(inhibit) => match self.state {
                 State::Locked { .. } => {
+                    self.phone_unlock_attempt = None;
                     tracing::info!("no need to inhibit sleep when already locked");
                 }
                 _ => {
@@ -1116,10 +1144,15 @@ impl cosmic::Application for App {
                     return self.common.dropdown_blur_rects(false);
                 }
             }
+            Message::PasswordInput(prompt, secret, value) => {
+                self.phone_unlock_attempt = None;
+                return self.update(common::Message::Prompt(prompt, secret, Some(value)).into());
+            }
             Message::Submit(value) => {
                 if value.is_empty() {
                     return Task::none();
                 }
+                self.phone_unlock_attempt = None;
                 self.common.error_opt = None;
                 self.authenticating = true;
                 match self.value_tx_opt.take() {
@@ -1132,7 +1165,46 @@ impl cosmic::Application for App {
                     None => tracing::warn!("tried to submit when value_tx_opt not set"),
                 }
             }
+            Message::StartPhoneUnlock => {
+                if !matches!(self.state, State::Locked { .. })
+                    || !self.phone_unlock_configured
+                    || self.authenticating
+                    || self.phone_unlock_attempt.is_some()
+                {
+                    return Task::none();
+                }
+
+                self.common.error_opt = None;
+                self.phone_unlock_sequence += 1;
+                let id = self.phone_unlock_sequence;
+                let (task, handle) = cosmic::task::future(async move {
+                    Message::PhoneUnlockFinished(id, phone_unlock::authenticate().await)
+                })
+                .abortable();
+                self.phone_unlock_attempt = Some((id, handle.abort_on_drop()));
+                return task;
+            }
+            Message::CancelPhoneUnlock => self.phone_unlock_attempt = None,
+            Message::PhoneUnlockFinished(id, result) => {
+                if !matches!(self.state, State::Locked { .. })
+                    || self.phone_unlock_attempt.as_ref().map(|(id, _)| *id) != Some(id)
+                {
+                    return Task::none();
+                }
+
+                self.phone_unlock_attempt = None;
+                match result {
+                    phone_unlock::Result::Authenticated => return self.update(Message::Unlock),
+                    phone_unlock::Result::Unavailable => {
+                        self.common.error_opt = Some(fl!("phone-unlock-unavailable"));
+                    }
+                    phone_unlock::Result::Failed => {
+                        self.common.error_opt = Some(fl!("phone-unlock-failed"));
+                    }
+                }
+            }
             Message::Suspend => {
+                self.phone_unlock_attempt = None;
                 #[cfg(feature = "logind")]
                 return cosmic::Task::future(async move { crate::logind::suspend().await.err() })
                     .and_then(|err| {
@@ -1178,6 +1250,7 @@ impl cosmic::Application for App {
                     State::Locked { .. } => {
                         tracing::info!("sessing unlocking");
                         self.state = State::Unlocking;
+                        self.phone_unlock_attempt = None;
                         // Clear errors
                         self.common.error_opt = None;
                         // Clear value_tx

@@ -3,6 +3,7 @@
 
 pub mod greeter;
 pub mod locker;
+pub mod phone_unlock;
 
 mod wayland;
 

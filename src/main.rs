@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use clap_lex::RawArgs;
-use cosmic_greeter::{greeter, locker};
+use cosmic_greeter::{greeter, locker, phone_unlock};
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -12,6 +12,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Parse the arguments
     while let Some(arg) = raw_args.next_os(&mut cursor) {
         match arg.to_str() {
+            Some(phone_unlock::WORKER_ARG) => {
+                std::process::exit(phone_unlock::run_worker());
+            }
             Some("--help") | Some("-h") => {
                 print_help(env!("CARGO_PKG_VERSION"), env!("VERGEN_GIT_SHA"));
                 return Ok(());
